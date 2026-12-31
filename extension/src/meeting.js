@@ -8,7 +8,7 @@
   const HITS_TO_JOIN = 2; // evita sugerir durante transições da página
   const MISSES_TO_LEAVE = 3; // evita dar a reunião por terminada num redesenho
 
-  const card = createCard("bottom");
+  const card = createCard();
   let inCall = false;
   let streak = 0;
 
@@ -78,25 +78,15 @@
       reply({ inCall, title: document.title });
     if (message.type !== "recorder-state") return;
 
-    if (message.state === "ready") {
-      card.show({
-        title: "Ainda não está a gravar",
-        text: [
-          'O ecrã já está partilhado, mas falta carregar em "Record" no gravador.',
-        ],
-        actions: [
-          {
-            label: "Ir para o gravador",
-            kind: "primary",
-            onClick: startRecording,
-          },
-        ],
-      });
-    } else if (message.state === "recording") {
+    if (message.state === "recording")
       card.show({ title: "A gravar esta reunião", hideAfter: 5000 });
-    } else {
-      card.hide();
-    }
+    else if (message.state === "saved")
+      card.show({
+        title: "Gravação guardada",
+        text: ["Está na pasta de transferências do browser."],
+        hideAfter: 8000,
+      });
+    else card.hide();
   });
 
   const interval = setInterval(check, CHECK_EVERY);

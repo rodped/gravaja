@@ -39,6 +39,15 @@ button {
 button:hover {
   background: #b82a22;
 }
+button.secondary {
+  margin-top: 8px;
+  color: #f4f4f6;
+  background: transparent;
+  border: 1px solid #5a5d6b;
+}
+button.secondary:hover {
+  background: #2b2d36;
+}
 button:disabled {
   color: #a9abb8;
   background: #2b2d36;

@@ -1,5 +1,6 @@
 const start = document.getElementById("start");
 const consent = document.getElementById("consent");
+const recover = document.getElementById("recover");
 
 // Gravar sem o consentimento de todos é crime em Portugal: sem confirmar, não se grava.
 consent.addEventListener("change", () => {
@@ -52,6 +53,14 @@ async function init() {
     });
     window.close();
   });
+
+  recover.addEventListener("click", async () => {
+    await chrome.tabs.create({
+      url: chrome.runtime.getURL("recorder/recorder.html"),
+    });
+    window.close();
+  });
+  recover.hidden = !(await recordings.interrupted()).length;
 }
 
 init();

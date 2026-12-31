@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Grava Já",
   "version": "0.1.0",
-  "description": "Sugere gravar as reuniões do Google Meet, Teams e Zoom com o gravador de ecrã gratuito do Jupitrr.",
+  "description": "Sugere gravar as reuniões do Google Meet, Teams e Zoom e grava-as no teu computador, com o acordo de todos.",
   "minimum_chrome_version": "116",
   "permissions": ["storage"],
   "background": { "service_worker": "src/background.js" },
@@ -16,11 +16,6 @@
         "https://*.zoom.us/wc/*"
       ],
       "js": ["src/platforms.js", "src/card.js", "src/meeting.js"],
-      "run_at": "document_idle"
-    },
-    {
-      "matches": ["https://jupitrr.com/tools/screen-recorder*"],
-      "js": ["src/card.js", "src/recorder.js"],
       "run_at": "document_idle"
     }
   ],

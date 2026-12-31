@@ -1,6 +1,6 @@
 // Teste de ponta a ponta, sem dependências: node test/e2e.mjs
 // Usa um Chrome isolado (perfil temporário, sem janela). As reuniões são páginas
-// simuladas nos domínios reais; o gravador é o verdadeiro site do Jupitrr.
+// simuladas nos domínios reais; a gravação é real, com um microfone simulado.
 // Com um argumento corre só os cenários cujo nome o contém.
 // CHROME=<caminho> escolhe outro executável; SHOTS=<pasta> guarda imagens.
 
@@ -22,7 +22,6 @@ const EXTENSION = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../extension",
 );
-const RECORDER = "https://jupitrr.com/tools/screen-recorder";
 const CHROME = [
   process.env.CHROME,
   "C:/Program Files/Google/Chrome/Application/chrome.exe",
@@ -31,9 +30,13 @@ const CHROME = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 ].find((file) => file && existsSync(file));
 
+// Com vários browsers acabados de instalar a arrancar ao mesmo tempo, a primeira
+// resposta da extensão pode demorar mais de 15 s.
+const FIRST_REPLY = 40_000;
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function until(what, check, timeout = 15_000) {
+async function until(what, check, timeout = 30_000) {
   const end = Date.now() + timeout;
   let last;
   while (Date.now() < end) {
@@ -46,8 +49,7 @@ async function until(what, check, timeout = 15_000) {
   );
 }
 
-async function launch() {
-  const dir = mkdtempSync(path.join(tmpdir(), "grava-ja-"));
+async function launch(dir = mkdtempSync(path.join(tmpdir(), "grava-ja-"))) {
   const args = [
     `--user-data-dir=${path.join(dir, "profile")}`,
     "--headless=new",
@@ -64,6 +66,7 @@ async function launch() {
     stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
   });
   const exited = new Promise((resolve) => chrome.once("exit", resolve));
+  chrome.stdio[3].on("error", () => {}); // o Chrome já fechou
   const pending = new Map();
   const listeners = [];
   let lastId = 0;
@@ -138,6 +141,14 @@ async function launch() {
             `document.readyState === 'complete' && location.href.startsWith(${JSON.stringify(url)})`,
           ),
         );
+        // Há cartões que se fecham ao fim de 5 s, e com a máquina ocupada o browser pode
+        // demorar mais do que isso a responder ao teste. Por isso é a página que os regista.
+        await run(`window.cards = [];
+          new MutationObserver((changes) => {
+            for (const { addedNodes } of changes)
+              for (const node of addedNodes)
+                if (node.localName === 'grava-ja-card') cards.push(node.shadowRoot.textContent);
+          }).observe(document.documentElement, { childList: true }); 0`);
       },
       card: () =>
         run(
@@ -146,7 +157,17 @@ async function launch() {
       waitCard: (text, timeout) =>
         until(
           `cartão "${text}"`,
-          async () => (await page.card()).includes(text) || (await page.card()),
+          async () => {
+            const cards = await run("cards.join(' / ')");
+            return cards.includes(text) || cards;
+          },
+          timeout,
+        ),
+      text: () => run(`document.body.innerText`),
+      waitText: (text, timeout) =>
+        until(
+          `texto "${text}"`,
+          async () => (await page.text()).includes(text) || (await page.text()),
           timeout,
         ),
       clickCard: (label) =>
@@ -207,7 +228,7 @@ async function launch() {
         found = (await targets()).find(
           (t) =>
             t.type === "page" &&
-            t.url.startsWith(RECORDER) &&
+            t.url.endsWith("/recorder/recorder.html") &&
             !known.has(t.targetId),
         );
         return Boolean(found);
@@ -215,16 +236,27 @@ async function launch() {
       known.add(found.targetId);
       return attach(found.targetId);
     },
+    // Termina o Chrome de repente, sem lhe dar tempo de guardar nada.
+    async crash() {
+      chrome.kill();
+      await exited;
+      await sleep(500);
+    },
     async close() {
       send("Browser.close").catch(() => {});
       await Promise.race([exited, sleep(5000).then(() => chrome.kill())]);
       await sleep(300);
-      rmSync(dir, {
-        recursive: true,
-        force: true,
-        maxRetries: 5,
-        retryDelay: 300,
-      });
+      try {
+        rmSync(dir, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 300,
+        });
+      } catch (error) {
+        // O Chrome ainda pode ter ficheiros abertos; isso não é uma falha do teste.
+        console.log(`       por apagar: ${dir} (${error.code})`);
+      }
     },
   };
 
@@ -244,15 +276,12 @@ async function launch() {
       async () =>
         (await browser.worker.run("chrome.action.getBadgeText({})")) === text,
     );
-  browser.activeIsRecorder = () =>
-    until("gravador à frente", () =>
-      browser.worker.run(`(async () => {
-        const [tab] = await chrome.tabs.query({ active: true });
-        return Boolean((await chrome.storage.session.get('sessions')).sessions[tab.id]);
-      })()`),
+  browser.active = (page) =>
+    until("separador à frente", () =>
+      page.run(`document.visibilityState === 'visible'`),
     );
   await send("Browser.grantPermissions", {
-    origin: new URL(RECORDER).origin,
+    origin: `chrome-extension://${id}`,
     permissions: ["audioCapture"],
   });
   return browser;
@@ -265,85 +294,215 @@ const JOIN = {
   teams: `document.body.insertAdjacentHTML('beforeend', '<button id="hangup-button">x</button>')`,
   zoom: `(() => { const f = document.createElement('iframe'); f.id = 'leave'; document.body.append(f); f.contentDocument.body.innerHTML = '<button aria-label="Leave">x</button>'; })()`,
 };
+const LEAVE = `document.getElementById('leave').remove()`;
 
-async function startRealRecording(browser, shots) {
+// Um tom de 1000 Hz faz de voz dos outros participantes.
+const TALK = `(async () => {
+  const audio = new AudioContext();
+  const tone = audio.createOscillator();
+  const volume = audio.createGain();
+  tone.frequency.value = 1000;
+  volume.gain.value = 0.3;
+  tone.connect(volume).connect(audio.destination);
+  tone.start();
+  await audio.resume();
+})()`;
+
+// Analisa a gravação que ficou na página: som, tamanho e cor da imagem perto do fim.
+const INSPECT = `(async () => {
+  const video = document.getElementById('playback');
+  const data = await (await fetch(video.src)).arrayBuffer();
+  const audio = await new AudioContext().decodeAudioData(data);
+  const samples = audio.getChannelData(0);
+  const size = Math.round(audio.sampleRate / 10);
+  const factor = 2 * Math.cos((2 * Math.PI * 1000) / audio.sampleRate);
+  let tone = 0;
+  let loudest = 0;
+  for (let start = 0; start + size <= samples.length; start += size) {
+    let a = 0, b = 0;
+    for (let i = start; i < start + size; i++) {
+      [a, b] = [samples[i] + factor * a - b, a];
+      loudest = Math.max(loudest, Math.abs(samples[i]));
+    }
+    tone = Math.max(tone, (2 * Math.sqrt(Math.max(0, a * a + b * b - factor * a * b))) / size);
+  }
+  const once = (name) => new Promise((resolve) => video.addEventListener(name, resolve, { once: true }));
+  if (video.readyState < 2) await once('loadeddata');
+  const seconds = video.duration;
+  const sought = once('seeked');
+  video.currentTime = seconds - 0.5;
+  await sought;
+  const canvas = new OffscreenCanvas(1, 1);
+  const pen = canvas.getContext('2d');
+  pen.drawImage(video, video.videoWidth / 2, video.videoHeight / 2, 1, 1, 0, 0, 1, 1);
+  const [red, green, blue] = pen.getImageData(0, 0, 1, 1).data;
+  return { seconds, tone, loudest, size: video.videoWidth + 'x' + video.videoHeight, green: green > 150 && red < 80 && blue < 80 };
+})()`;
+
+async function captureDownloads(browser) {
+  const folder = path.join(browser.dir, "downloads");
+  mkdirSync(folder, { recursive: true });
+  await browser.send("Browser.setDownloadBehavior", {
+    behavior: "allow",
+    downloadPath: folder,
+  });
+  return () =>
+    until("ficheiro MP4 guardado", async () => {
+      const [name = "", ...others] = readdirSync(folder);
+      if (
+        others.length ||
+        !/^Reuniao de teste \d{4}-\d\d-\d\d \d\dh\d\d\.mp4$/.test(name)
+      )
+        return [name, ...others].join();
+      const file = readFileSync(path.join(folder, name));
+      const length = file.readBigUInt64BE(file.indexOf("mvhd") + 28);
+      return (
+        (file.subarray(4, 8).toString() === "ftyp" && length > 3000n) ||
+        `duração no cabeçalho: ${length} ms`
+      );
+    });
+}
+
+function expect(what, condition, value) {
+  if (!condition) throw new Error(`${what}: ${JSON.stringify(value)}`);
+}
+
+async function startRecording(browser, { talk = false, shots = false } = {}) {
   const meeting = await browser.open();
   await meeting.mock("https://meet.google.com/abc-defg-hij", lobby);
   await sleep(4500);
   if (await meeting.card())
     throw new Error("sugeriu gravar antes de entrar na reunião");
+  if (talk) await meeting.run(TALK);
 
   await meeting.run(JOIN.meet);
-  await meeting.waitCard("Queres gravar esta reunião?");
+  await meeting.waitCard("Queres gravar esta reunião?", FIRST_REPLY);
   if (shots) await meeting.shot("1-sugestao");
   await meeting.consent("Gravar");
-  if (shots) await meeting.shot("1-sugestao-confirmada");
   await meeting.clickCard("Gravar");
 
   const recorder = await browser.newRecorder();
-  await recorder.waitCard(
+  await recorder.waitText(
     'Na lista de separadores, escolhe "Reuniao de teste"',
-    20_000,
   );
-  await browser.activeIsRecorder();
-  await sleep(1000);
+  await browser.active(recorder);
   if (shots) await recorder.shot("2-preparar");
 
-  await recorder.click("Enable screen");
-  await recorder.waitCard("Não feches este separador");
+  await recorder.click("Escolher e gravar");
+  await recorder.waitText("Podes voltar à reunião", 30_000);
   await meeting.waitCard("A gravar esta reunião");
   await browser.badge("REC");
-  if (shots) await recorder.shot("3-a-gravar");
-  await sleep(2500);
+  await browser.active(meeting);
   return { meeting, recorder };
 }
 
 const scenarios = {
   async "gravar, sair da reunião e guardar"(browser) {
-    const downloads = path.join(browser.dir, "downloads");
-    mkdirSync(downloads);
-    await browser.send("Browser.setDownloadBehavior", {
-      behavior: "allow",
-      downloadPath: downloads,
+    const saved = await captureDownloads(browser);
+    const { meeting, recorder } = await startRecording(browser, {
+      talk: true,
+      shots: true,
     });
 
-    const { meeting, recorder } = await startRealRecording(browser, true);
-    await meeting.call("Page.bringToFront");
-    await meeting.run(`document.getElementById('leave').remove()`);
-    await recorder.waitCard("A reunião terminou");
-    await browser.activeIsRecorder();
+    // Mudar o tamanho da janela a meio não pode estragar o vídeo.
+    const { windowId } = await browser.send("Browser.getWindowForTarget", {
+      targetId: meeting.targetId,
+    });
+    await browser.send("Browser.setWindowBounds", {
+      windowId,
+      bounds: { width: 1000, height: 700 },
+    });
+    await meeting.run(`document.body.style.background = '#00c800'`);
+    await recorder.shot("3-a-gravar");
 
-    await recorder.click("Stop");
-    await recorder.waitCard("Gravação pronta");
-    await browser.badge("!");
-    await recorder.shot("4-pronta");
-
-    await recorder.click("Download");
-    await recorder.waitCard("Gravação guardada");
+    await meeting.run(LEAVE);
+    await recorder.waitText("A reunião terminou");
+    await browser.active(recorder);
+    await recorder.shot("4-terminou");
+    await recorder.waitText("Gravação guardada", 25_000);
     await browser.badge("");
-    await until("ficheiro MP4 guardado", async () => {
-      const file = readdirSync(downloads).find((name) => name.endsWith(".mp4"));
-      return (
-        Boolean(file) &&
-        readFileSync(path.join(downloads, file)).subarray(4, 8).toString() ===
-          "ftyp"
-      );
-    });
+    await saved();
+    await recorder.shot("5-guardada");
+    const result = await recorder.run(INSPECT);
+    expect("tamanho da imagem", result.size === "1920x1080", result);
+    expect("imagem perto do fim", result.green, result);
+    expect("som da reunião", result.tone > 0.05, result);
+
+    // A mesma página não grava outra vez: seria sem confirmar o consentimento.
+    await recorder.call("Page.reload");
+    await recorder.waitText("Para gravar, entra numa reunião");
+    const text = await recorder.text();
+    expect("página usada", !text.includes("Escolher e gravar"), text);
+    expect("cópia apagada", !text.includes("Gravações interrompidas"), text);
   },
 
-  async "fechar o separador da reunião a meio"(browser) {
-    const { meeting, recorder } = await startRealRecording(browser, false);
+  async "voltar a entrar e fechar o separador da reunião"(browser) {
+    const saved = await captureDownloads(browser);
+    const { meeting, recorder } = await startRecording(browser);
+    await meeting.run(LEAVE);
+    await recorder.waitText("A reunião terminou");
+    await meeting.run(JOIN.meet);
+    await until(
+      "continuar a gravar ao voltar a entrar",
+      async () => !(await recorder.text()).includes("A reunião terminou"),
+    );
     await browser.send("Target.closeTarget", { targetId: meeting.targetId });
-    await recorder.waitCard("Gravação pronta");
-    await browser.badge("!");
-    await browser.activeIsRecorder();
+    await recorder.waitText("Gravação guardada");
+    await browser.active(recorder);
+    await saved();
+    // A reunião estava em silêncio: o som só pode ser o do microfone simulado.
+    const result = await recorder.run(INSPECT);
+    expect("som do microfone", result.loudest > 0.02, result);
+  },
+
+  async "o browser falha a meio da gravação"(browser) {
+    await startRecording(browser);
+    await sleep(8000);
+    await browser.crash();
+
+    const again = await launch(browser.dir);
+    try {
+      const saved = await captureDownloads(again);
+      const popup = await again.open(
+        `chrome-extension://${again.extensionId}/popup/popup.html`,
+      );
+      await popup.waitText("Recuperar gravação interrompida");
+      await popup.shot("6-popup-recuperar");
+      await popup.click("Recuperar gravação interrompida");
+      const recorder = await again.newRecorder();
+      await recorder.waitText("Gravações interrompidas");
+      await recorder.shot("7-recuperar");
+      const text = await recorder.text();
+      expect("sem consentimento", !text.includes("Escolher e gravar"), text);
+      await recorder.click("Guardar");
+      await saved();
+
+      const seconds = await recorder.run(`(async () => {
+        const [info] = await recordings.interrupted();
+        const video = document.createElement('video');
+        video.src = URL.createObjectURL(await recordings.read(info));
+        await new Promise((resolve, reject) => { video.onloadeddata = resolve; video.onerror = () => reject(video.error); });
+        return video.duration;
+      })()`);
+      expect("segundos recuperados", seconds > 4, seconds);
+
+      await recorder.run(`window.confirm = () => true`);
+      await recorder.click("Apagar");
+      await until("cópia apagada", async () =>
+        recorder.run(
+          `recordings.interrupted().then((all) => all.length === 0)`,
+        ),
+      );
+    } finally {
+      await again.close();
+    }
   },
 
   async "Teams: sugerir e deixar de sugerir"(browser) {
     const teams = await browser.open();
     await teams.mock("https://teams.microsoft.com/v2/", lobby);
     await teams.run(JOIN.teams);
-    await teams.waitCard("Queres gravar esta reunião?");
+    await teams.waitCard("Queres gravar esta reunião?", FIRST_REPLY);
     await teams.clickCard("Não voltar a sugerir no Microsoft Teams");
 
     await teams.call("Page.reload");
@@ -362,53 +521,50 @@ const scenarios = {
       );
       return boxes === "true,false,true" || boxes;
     });
-    await popup.shot("5-popup");
+    await popup.shot("8-popup");
     await popup.consent("Abrir o gravador");
     await popup.click("Abrir o gravador");
     const recorder = await browser.newRecorder();
-    await recorder.waitCard("Se a reunião estiver numa aplicação", 20_000);
+    await recorder.waitText("Se a reunião estiver numa aplicação");
   },
 
-  async "Zoom: avisar quando o gravador não arranca"(browser) {
+  async "Zoom: cancelar, partilhar sem som e recusar o microfone"(browser) {
     const zoom = await browser.open();
     await zoom.mock("https://app.zoom.us/wc/123456789/join", lobby);
     await zoom.run(JOIN.zoom);
-    await zoom.waitCard("Queres gravar esta reunião?");
+    await zoom.waitCard("Queres gravar esta reunião?", FIRST_REPLY);
     await zoom.consent("Gravar");
     await zoom.clickCard("Gravar");
 
-    // O botão "Record" desta página simulada não faz nada.
     const recorder = await browser.newRecorder();
-    await recorder.mock(
-      RECORDER,
-      `<body><button onclick="this.textContent = 'Record'">Enable screen</button>`,
-    );
-    await recorder.waitCard("Preparar a gravação");
-    await recorder.click("Enable screen");
-    await recorder.waitCard("Ainda não está a gravar");
-    await zoom.waitCard("Ainda não está a gravar");
-  },
-
-  async "página do Jupitrr aberta à mão ou alterada"(browser) {
-    const manual = await browser.open();
-    await manual.mock(RECORDER, "<body><button>Enable screen</button>");
-    await sleep(2000);
-    if (await manual.card())
-      throw new Error("interferiu numa página que o utilizador abriu");
-
-    const popup = await browser.open(
-      `chrome-extension://${browser.extensionId}/popup/popup.html`,
-    );
-    await until("popup pronto", () =>
-      popup.run(`document.getElementById('status').textContent !== ''`),
-    );
-    await popup.consent("Abrir o gravador");
-    await popup.click("Abrir o gravador");
-    let recorder = await browser.newRecorder();
-    if (recorder.targetId === manual.targetId)
-      recorder = await browser.newRecorder();
-    await recorder.mock(RECORDER, "<body><p>Página nova");
-    await recorder.waitCard("Não reconheço esta página", 35_000);
+    await recorder.waitText("Preparar a gravação");
+    await recorder.run(`(() => {
+      const media = navigator.mediaDevices;
+      const real = media.getDisplayMedia.bind(media);
+      let attempts = 0;
+      media.getDisplayMedia = async (options) => {
+        attempts += 1;
+        if (attempts === 1) throw new DOMException('', 'NotAllowedError');
+        return real({ ...options, audio: false });
+      };
+      media.getUserMedia = async () => { throw new DOMException('', 'NotAllowedError'); };
+    })()`);
+    await recorder.click("Escolher e gravar");
+    await recorder.waitText("Não foi escolhido nada");
+    await recorder.click("Escolher e gravar");
+    await recorder.waitText("Falta o som da reunião");
+    await recorder.shot("9-sem-som");
+    await recorder.click("Gravar sem esse som");
+    await recorder.waitText("a gravação continua, mas sem a tua voz", 30_000);
+    await browser.badge("REC");
+    await browser.active(recorder);
+    await recorder.shot("10-sem-microfone");
+    await sleep(3000);
+    await recorder.click("Parar e guardar");
+    await recorder.waitText("Gravação guardada");
+    await zoom.waitCard("Gravação guardada");
+    const result = await recorder.run(INSPECT);
+    expect("devia estar em silêncio", result.loudest < 0.001, result);
   },
 };
 
@@ -428,8 +584,8 @@ const results = await Promise.all(
       browser = await launch();
       await Promise.race([
         scenario(browser),
-        sleep(75_000).then(() => {
-          throw new Error("excedeu 75 s");
+        sleep(120_000).then(() => {
+          throw new Error("excedeu 120 s");
         }),
       ]);
     } catch (caught) {

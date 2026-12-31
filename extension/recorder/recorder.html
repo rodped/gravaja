@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="pt-PT">
+  <head>
+    <meta charset="utf-8" />
+    <title>Gravador do Grava Já</title>
+    <link rel="icon" href="../icons/32.png" />
+    <link rel="stylesheet" href="recorder.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Grava Já</h1>
+      <p id="problem" role="alert"></p>
+
+      <!-- Cada secção só aparece nos estados indicados em data-view. -->
+      <section data-view="closed" hidden>
+        <p>
+          Para gravar, entra numa reunião no browser ou carrega no ícone da
+          extensão.
+        </p>
+      </section>
+
+      <section data-view="idle" hidden>
+        <h2>Preparar a gravação</h2>
+        <ol>
+          <li>Carrega em "Escolher e gravar".</li>
+          <li id="pick"></li>
+          <li>
+            Confirma que a partilha do áudio está ligada. Sem ela não se ouvem
+            os outros participantes.
+          </li>
+        </ol>
+        <p>A gravação começa logo a seguir e fica só no teu computador.</p>
+      </section>
+
+      <section data-view="silent" hidden>
+        <h2>Falta o som da reunião</h2>
+        <p>
+          O que escolheste não tem o áudio partilhado, por isso os outros
+          participantes não se vão ouvir.
+        </p>
+        <button id="retry" type="button" class="primary">
+          Escolher outra vez
+        </button>
+        <button id="accept-silent" type="button">Gravar sem esse som</button>
+      </section>
+
+      <section data-view="starting" hidden>
+        <h2>A preparar o gravador</h2>
+        <p>Demora alguns segundos. Não feches este separador.</p>
+      </section>
+
+      <section data-view="recording" hidden>
+        <h2 class="live">A gravar <span id="elapsed">0:00</span></h2>
+        <p>Podes voltar à reunião, mas não feches este separador.</p>
+        <div id="ended" hidden>
+          <p>
+            A reunião terminou. A gravação vai parar e ser guardada dentro de
+            <span id="left"></span> s.
+          </p>
+          <button id="continue" type="button">Continuar a gravar</button>
+        </div>
+      </section>
+
+      <label data-view="idle recording" hidden>
+        <input id="mic" type="checkbox" checked />
+        <span>
+          Gravar também o meu microfone
+          <small>
+            É gravado mesmo que estejas em mudo na reunião. Podes desligá-lo
+            aqui a qualquer momento.
+          </small>
+        </span>
+      </label>
+
+      <button id="start" type="button" class="primary" data-view="idle" hidden>
+        Escolher e gravar
+      </button>
+      <button
+        id="stop"
+        type="button"
+        class="primary"
+        data-view="recording"
+        hidden
+      >
+        Parar e guardar
+      </button>
+
+      <section data-view="saving" hidden>
+        <h2>A guardar a gravação</h2>
+        <p>Não feches este separador.</p>
+      </section>
+
+      <section data-view="saved" hidden>
+        <h2>Gravação guardada</h2>
+        <p id="file"></p>
+        <p>
+          Confirma que está na pasta de transferências antes de fechares este
+          separador.
+        </p>
+        <video id="playback" controls></video>
+        <button id="save-again" type="button">Guardar outra vez</button>
+      </section>
+
+      <section id="interrupted" hidden>
+        <h2>Gravações interrompidas</h2>
+        <p>
+          O browser fechou antes de serem guardadas. Guarda-as e, quando
+          confirmares que o ficheiro está bom, apaga a cópia que ficou aqui.
+        </p>
+        <ul></ul>
+      </section>
+    </main>
+    <script src="../src/recordings.js"></script>
+    <script src="recorder.js"></script>
+  </body>
+</html>
