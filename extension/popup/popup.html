@@ -8,7 +8,11 @@
   <body>
     <h1>Grava Já</h1>
     <p id="status"></p>
-    <button id="start" type="button">Abrir o gravador</button>
+    <label id="consent-label">
+      <input id="consent" type="checkbox" />
+      Todos os participantes concordaram em ser gravados.
+    </label>
+    <button id="start" type="button" disabled>Abrir o gravador</button>
     <fieldset>
       <legend>Sugerir gravação em</legend>
       <div id="platforms"></div>

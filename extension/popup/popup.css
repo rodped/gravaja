@@ -39,6 +39,11 @@ button {
 button:hover {
   background: #b82a22;
 }
+button:disabled {
+  color: #a9abb8;
+  background: #2b2d36;
+  cursor: not-allowed;
+}
 
 fieldset {
   margin: 16px 0 0;
@@ -61,11 +66,19 @@ label {
   padding: 4px 0;
   cursor: pointer;
 }
+#consent-label {
+  align-items: flex-start;
+  margin-bottom: 12px;
+}
 input {
+  flex: none;
   width: 16px;
   height: 16px;
   margin: 0;
   accent-color: #d2342b;
+}
+#consent {
+  margin-top: 2px;
 }
 
 :focus-visible {

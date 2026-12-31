@@ -28,7 +28,10 @@
   function suggest() {
     card.show({
       title: "Queres gravar esta reunião?",
-      text: ["Avisa os participantes antes de começares a gravar."],
+      text: [
+        "Diz a todos que queres gravar e para quê, e espera que concordem. Em Portugal, gravar sem consentimento é crime.",
+      ],
+      confirm: "Todos os participantes concordaram em ser gravados.",
       actions: [
         { label: "Gravar", kind: "primary", onClick: startRecording },
         { label: "Agora não" },
@@ -38,7 +41,7 @@
           onClick: () => send({ type: "mute-platform", platform: platform.id }),
         },
       ],
-      hideAfter: 60_000,
+      hideAfter: 180_000, // dá tempo para pedir o consentimento a todos
     });
   }
 

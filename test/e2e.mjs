@@ -153,6 +153,25 @@ async function launch() {
         run(
           `[...document.querySelector('grava-ja-card').shadowRoot.querySelectorAll('button')].find((b) => b.textContent === ${JSON.stringify(label)}).click()`,
         ),
+      // Confirma o consentimento, depois de garantir que sem ele o botão não funciona.
+      async consent(label) {
+        const find = (what) => `(() => {
+          const root = document.querySelector('grava-ja-card')?.shadowRoot ?? document;
+          const box = root.querySelector('input');
+          const button = [...root.querySelectorAll('button')].find((b) => b.textContent === ${JSON.stringify(label)});
+          return ${what};
+        })()`;
+        if (!(await run(find("!box.checked && button.disabled"))))
+          throw new Error(`"${label}" ativo sem consentimento`);
+        await run(find("box.click()"));
+        if (await run(find("button.disabled")))
+          throw new Error(`"${label}" bloqueado depois do consentimento`);
+        // Voltar atrás na confirmação volta a bloquear.
+        await run(find("box.click()"));
+        if (!(await run(find("button.disabled"))))
+          throw new Error(`"${label}" ativo depois de retirar o consentimento`);
+        await run(find("box.click()"));
+      },
       click: (label) =>
         run(
           `[...document.querySelectorAll('button, a, [type="button"]')].find((b) => b.textContent.trim() === ${JSON.stringify(label)}).click()`,
@@ -257,6 +276,8 @@ async function startRealRecording(browser, shots) {
   await meeting.run(JOIN.meet);
   await meeting.waitCard("Queres gravar esta reunião?");
   if (shots) await meeting.shot("1-sugestao");
+  await meeting.consent("Gravar");
+  if (shots) await meeting.shot("1-sugestao-confirmada");
   await meeting.clickCard("Gravar");
 
   const recorder = await browser.newRecorder();
@@ -337,11 +358,12 @@ const scenarios = {
     );
     await until("opções do popup", async () => {
       const boxes = await popup.run(
-        `[...document.querySelectorAll('input')].map((box) => box.checked).join()`,
+        `[...document.querySelectorAll('#platforms input')].map((box) => box.checked).join()`,
       );
       return boxes === "true,false,true" || boxes;
     });
     await popup.shot("5-popup");
+    await popup.consent("Abrir o gravador");
     await popup.click("Abrir o gravador");
     const recorder = await browser.newRecorder();
     await recorder.waitCard("Se a reunião estiver numa aplicação", 20_000);
@@ -352,6 +374,7 @@ const scenarios = {
     await zoom.mock("https://app.zoom.us/wc/123456789/join", lobby);
     await zoom.run(JOIN.zoom);
     await zoom.waitCard("Queres gravar esta reunião?");
+    await zoom.consent("Gravar");
     await zoom.clickCard("Gravar");
 
     // O botão "Record" desta página simulada não faz nada.
@@ -379,6 +402,7 @@ const scenarios = {
     await until("popup pronto", () =>
       popup.run(`document.getElementById('status').textContent !== ''`),
     );
+    await popup.consent("Abrir o gravador");
     await popup.click("Abrir o gravador");
     let recorder = await browser.newRecorder();
     if (recorder.targetId === manual.targetId)

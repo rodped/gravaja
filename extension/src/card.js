@@ -18,6 +18,8 @@ const CARD_CSS = `
   p { margin: 0 0 6px; color: #cfd0d8; overflow-wrap: anywhere; }
   ol { margin: 0 0 6px; padding-left: 20px; color: #cfd0d8; overflow-wrap: anywhere; }
   li { margin-bottom: 6px; }
+  label { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; cursor: pointer; }
+  input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: #d2342b; color-scheme: dark; }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
   button {
     font: inherit; font-weight: 600; cursor: pointer; padding: 7px 14px;
@@ -26,12 +28,15 @@ const CARD_CSS = `
   button:hover { background: #2b2d36; }
   button.primary { background: #d2342b; border-color: #d2342b; color: #fff; }
   button.primary:hover { background: #b82a22; }
+  button:disabled, button.primary:disabled {
+    color: #a9abb8; background: #2b2d36; border-color: #3a3c46; cursor: not-allowed;
+  }
   button.link {
     flex-basis: 100%; padding: 2px 0; border: 0; text-align: left;
     font-weight: 400; color: #a9abb8; text-decoration: underline;
   }
   button.link:hover { background: transparent; color: #f4f4f6; }
-  button:focus-visible { outline: 2px solid #8ab4ff; outline-offset: 2px; }
+  :focus-visible { outline: 2px solid #8ab4ff; outline-offset: 2px; }
 `;
 
 // position: 'top' | 'bottom', sempre encostado à direita.
@@ -46,7 +51,15 @@ function createCard(position) {
   }
 
   // actions: [{ label, kind?: 'primary' | 'link', onClick? }]. Qualquer ação fecha o cartão.
-  function show({ title, text = [], steps = [], actions = [], hideAfter = 0 }) {
+  // confirm: texto de uma caixa que tem de ser marcada para a ação 'primary' ficar ativa.
+  function show({
+    title,
+    text = [],
+    steps = [],
+    confirm = "",
+    actions = [],
+    hideAfter = 0,
+  }) {
     hide();
     host = document.createElement("grava-ja-card");
     const root = host.attachShadow({ mode: "open" });
@@ -70,13 +83,29 @@ function createCard(position) {
       steps.forEach((step) => add(list, "li", step));
     }
     text.forEach((line) => add(card, "p", line));
+    let box = null;
+    if (confirm) {
+      const label = add(card, "label");
+      box = add(label, "input");
+      box.type = "checkbox";
+      label.append(confirm);
+      // Quem marcou a caixa está a usar o cartão: já não se fecha sozinho.
+      box.addEventListener("change", () => clearTimeout(timer));
+    }
     if (actions.length) {
       const row = add(card, "div", "", "actions");
       for (const { label, kind, onClick } of actions) {
-        add(row, "button", label, kind).addEventListener("click", () => {
+        const button = add(row, "button", label, kind);
+        button.addEventListener("click", () => {
           hide();
           onClick?.();
         });
+        if (box && kind === "primary") {
+          button.disabled = true;
+          box.addEventListener("change", () => {
+            button.disabled = !box.checked;
+          });
+        }
       }
     }
 
