@@ -2,8 +2,9 @@
 
 const RECORDER_URL = chrome.runtime.getURL("recorder/recorder.html");
 
-// Sessões: { [recorderTabId]: { meetingTabId | null, title, state } }
-// state: "idle" | "recording" | "saved"
+// Sessões: { [recorderTabId]: { meetingTabId | null, title, call | null, state } }
+// call: que reunião é, se a página o disser
+// state: "idle" | "recording" | "saved" | "unsaved" | "expired" (abriu-se outra reunião)
 // Ficam em storage.session porque o browser desliga este script quando está parado.
 const readSessions = async () =>
   (await chrome.storage.session.get("sessions")).sessions ?? {};
@@ -51,55 +52,94 @@ async function openRecorder(meetingTabId) {
   return chrome.tabs.create({ url: RECORDER_URL });
 }
 
-async function startRecording(meetingTabId, title) {
+async function startRecording(meetingTabId, { title, call = null }) {
   const sessions = await readSessions();
   const current = findByMeeting(sessions, meetingTabId);
   if (isRecording(current)) return focusTab(current.recorderTabId);
-  if (current?.state === "idle")
+  const session = { meetingTabId, title, call, state: "idle" };
+  if (["idle", "expired"].includes(current?.state)) {
+    sessions[current.recorderTabId] = session;
+    await writeSessions(sessions);
     return focusTab(current.recorderTabId, { url: RECORDER_URL });
+  }
 
   const tab = await openRecorder(meetingTabId);
-  sessions[tab.id] = { meetingTabId, title, state: "idle" };
+  sessions[tab.id] = session;
   await writeSessions(sessions);
   // É este separador que grava: o browser não o pode descartar para poupar memória.
   await chrome.tabs.update(tab.id, { autoDiscardable: false });
 }
 
-// Traz o gravador para a frente se ainda estiver a gravar.
-async function meetingEnded(meetingTabId) {
+// gone: a página da reunião fechou, e não apenas o botão de sair que desapareceu.
+async function meetingEnded(meetingTabId, gone) {
   const session = findByMeeting(await readSessions(), meetingTabId);
-  if (!isRecording(session)) return;
-  await focusTab(session.recorderTabId);
-  await tell(session.recorderTabId, { type: "meeting-ended" });
+  if (isRecording(session))
+    await tell(session.recorderTabId, { type: "meeting-ended", gone });
+}
+
+// Sem página de reunião onde mostrar o aviso, faz piscar a janela do gravador.
+async function callAttention(recorderTabId) {
+  const { windowId } = await chrome.tabs.update(recorderTabId, {
+    active: true,
+  });
+  await chrome.windows.update(windowId, { drawAttention: true });
 }
 
 const handlers = {
-  async "meeting-joined"({ platform }, tabId) {
+  // Quem confirmou o consentimento fê-lo para outra reunião.
+  async "meeting-opened"({ call }, tabId) {
     const session = findByMeeting(await readSessions(), tabId);
-    if (isRecording(session)) {
-      await tell(session.recorderTabId, { type: "meeting-resumed" });
-      return { suggest: false };
-    }
-    return { suggest: !(await readMuted()).includes(platform) };
+    if (session?.call && session.call !== call)
+      await tell(session.recorderTabId, { type: "meeting-changed" });
   },
-  "meeting-left": (_message, tabId) => meetingEnded(tabId),
+  async "meeting-joined"({ platform, call }, tabId) {
+    const session = findByMeeting(await readSessions(), tabId);
+    const wasRecording = isRecording(session);
+    if (wasRecording) {
+      const known = call && session.call;
+      const continues = await tell(session.recorderTabId, {
+        type: "meeting-resumed",
+        same: known ? call === session.call : null,
+      });
+      if (continues) return { suggest: false };
+    }
+    return {
+      suggest: !(await readMuted()).includes(platform),
+      stopped: wasRecording,
+    };
+  },
+  "meeting-left": ({ gone }, tabId) => meetingEnded(tabId, gone),
   // O popup indica o separador da reunião, ou null se ela não estiver no browser.
   "start-recording": (message, tabId) =>
-    startRecording("tabId" in message ? message.tabId : tabId, message.title),
+    startRecording("tabId" in message ? message.tabId : tabId, message),
+  // Pedido pelo próprio gravador ou pela página da reunião.
+  async "show-recorder"(_message, tabId) {
+    const sessions = await readSessions();
+    const recorderTabId = sessions[tabId]
+      ? tabId
+      : findByMeeting(sessions, tabId)?.recorderTabId;
+    if (recorderTabId) await focusTab(recorderTabId);
+  },
   async "mute-platform"({ platform }) {
     await chrome.storage.local.set({
       muted: [...new Set([...(await readMuted()), platform])],
     });
   },
   "recorder-hello": async (_message, tabId) => (await readSessions())[tabId],
-  async "recorder-state"({ state }, tabId) {
+  // alert: { title, text }, se houver um problema de que é preciso avisar.
+  async "recorder-state"({ state, alert }, tabId) {
     const sessions = await readSessions();
     const session = sessions[tabId];
     if (!session) return;
     session.state = state;
     await writeSessions(sessions);
     if (session.meetingTabId !== null)
-      await tell(session.meetingTabId, { type: "recorder-state", state });
+      await tell(session.meetingTabId, {
+        type: "recorder-state",
+        state,
+        alert,
+      });
+    else if (alert) await callAttention(tabId);
   },
 };
 
@@ -124,7 +164,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   enqueue(async () => {
     const sessions = await readSessions();
-    if (!sessions[tabId]) return meetingEnded(tabId);
+    if (!sessions[tabId]) return meetingEnded(tabId, true);
     delete sessions[tabId];
     await writeSessions(sessions);
   }).catch(() => {}); // já registado na fila

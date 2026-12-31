@@ -7,10 +7,12 @@
   const CHECK_EVERY = 2000;
   const HITS_TO_JOIN = 2; // evita sugerir durante transições da página
   const MISSES_TO_LEAVE = 3; // evita dar a reunião por terminada num redesenho
+  const SUGGESTION = "Queres gravar esta reunião?";
 
   const card = createCard();
   let inCall = false;
   let streak = 0;
+  let lastCall = null;
 
   const send = async (message) => {
     try {
@@ -23,12 +25,22 @@
   };
 
   const startRecording = () =>
-    send({ type: "start-recording", title: document.title });
+    send({
+      type: "start-recording",
+      title: document.title,
+      call: callIn(platform),
+    });
 
-  function suggest() {
+  // stopped: a gravação que estava a decorrer parou, por poder já ser outra reunião.
+  function suggest(stopped) {
     card.show({
-      title: "Queres gravar esta reunião?",
+      title: SUGGESTION,
       text: [
+        ...(stopped
+          ? [
+              "A gravação anterior parou e vai ser guardada, porque esta pode ser outra reunião.",
+            ]
+          : []),
         "Diz a todos que queres gravar e para quê, e espera que concordem. Em Portugal, gravar sem consentimento é crime.",
       ],
       confirm: "Todos os participantes concordaram em ser gravados.",
@@ -46,6 +58,13 @@
   }
 
   async function check() {
+    // O consentimento vale para uma só reunião: avisa logo que se abre outra.
+    const call = callIn(platform);
+    if (call && call !== lastCall) {
+      lastCall = call;
+      send({ type: "meeting-opened", call });
+    }
+
     if (isInCall(platform) === inCall) {
       streak = 0;
       return;
@@ -59,28 +78,48 @@
       const reply = await send({
         type: "meeting-joined",
         platform: platform.id,
+        call,
       });
-      if (reply?.suggest) suggest();
+      if (reply?.suggest) suggest(reply.stopped);
     } else {
       card.hide();
-      send({ type: "meeting-left" });
+      send({ type: "meeting-left", gone: false });
     }
   }
 
   // Quando se sai mudando de página, a verificação periódica já não chega a correr.
   addEventListener("pagehide", () => {
-    if (inCall) send({ type: "meeting-left" });
+    send({ type: "meeting-left", gone: true });
     inCall = false;
   });
 
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
     if (message.type === "meeting-info")
-      reply({ inCall, title: document.title });
+      reply({ inCall, title: document.title, call: callIn(platform) });
     if (message.type !== "recorder-state") return;
 
-    if (message.state === "recording")
+    if (message.alert) {
+      card.show({
+        ...message.alert,
+        actions: [
+          {
+            label: "Ver o gravador",
+            kind: "primary",
+            onClick: () => send({ type: "show-recorder" }),
+          },
+          { label: "Fechar" },
+        ],
+      });
+      return;
+    }
+    // Não tapa o pedido para gravar a reunião em que se acabou de entrar.
+    if (card.isShowing(SUGGESTION)) return;
+
+    if (message.state === "recording") {
       card.show({ title: "A gravar esta reunião", hideAfter: 5000 });
-    else if (message.state === "saved")
+      // Saiu-se enquanto o gravador arrancava.
+      if (!inCall) send({ type: "meeting-left", gone: false });
+    } else if (message.state === "saved")
       card.show({
         title: "Gravação guardada",
         text: ["Está na pasta de transferências do browser."],

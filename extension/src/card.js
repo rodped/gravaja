@@ -38,11 +38,13 @@ const CARD_CSS = `
 function createCard() {
   let host = null;
   let timer = null;
+  let shown = null; // título do cartão visível
 
   function hide() {
     clearTimeout(timer);
     host?.remove();
     host = null;
+    shown = null;
   }
 
   // actions: [{ label, kind?: 'primary' | 'link', onClick? }]. Qualquer ação fecha o cartão.
@@ -100,8 +102,9 @@ function createCard() {
     }
 
     document.documentElement.append(host);
+    shown = title;
     if (hideAfter) timer = setTimeout(hide, hideAfter);
   }
 
-  return { show, hide };
+  return { show, hide, isShowing: (title) => shown === title };
 }

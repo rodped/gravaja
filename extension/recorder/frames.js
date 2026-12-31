@@ -8,6 +8,7 @@
 // Mensagens que recebe:
 // - { source }: de onde vêm e para onde vão as imagens. Responde "ready" à primeira.
 // - { live }: se as envia ou só fica com a última.
+// Envia "tick" duas vezes por segundo, para a página ter um relógio que não abranda.
 
 const REPEAT_MS = 1000;
 let setLive = null;
@@ -51,6 +52,7 @@ async function prepare({ readable, writable, width, height }) {
   }
 
   const repeat = setInterval(() => {
+    postMessage("tick");
     if (live && idle() >= REPEAT_MS) sendAgain();
   }, REPEAT_MS / 2);
 

@@ -87,16 +87,27 @@
 
       <section data-view="saving" hidden>
         <h2>A guardar a gravação</h2>
-        <p>Não feches este separador.</p>
+        <p>
+          Não feches este separador. Se o browser perguntar onde guardar,
+          escolhe a pasta.
+        </p>
+      </section>
+
+      <section data-view="unsaved" hidden>
+        <h2>A gravação não foi guardada</h2>
+        <p>
+          Não se perdeu: ficou uma cópia no browser. Se fechares este separador,
+          podes recuperá-la no ícone da extensão.
+        </p>
+        <button id="try-again" type="button" class="primary">
+          Tentar guardar outra vez
+        </button>
       </section>
 
       <section data-view="saved" hidden>
         <h2>Gravação guardada</h2>
         <p id="file"></p>
-        <p>
-          Confirma que está na pasta de transferências antes de fechares este
-          separador.
-        </p>
+        <p>Está na pasta de transferências. Já podes fechar este separador.</p>
         <video id="playback" controls></video>
         <button id="save-again" type="button">Guardar outra vez</button>
       </section>

@@ -13,7 +13,9 @@ async function currentMeeting() {
   const info = await chrome.tabs
     .sendMessage(tab.id, { type: "meeting-info" })
     .catch(() => null);
-  return info?.inCall ? { tabId: tab.id, title: info.title } : null;
+  return info?.inCall
+    ? { tabId: tab.id, title: info.title, call: info.call }
+    : null;
 }
 
 async function setSuggest(platform, enabled) {

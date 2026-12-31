@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "Sugere gravar as reuniões do Google Meet, Teams e Zoom e grava-as no teu computador, com o acordo de todos.",
   "minimum_chrome_version": "116",
-  "permissions": ["storage"],
+  "permissions": ["storage", "unlimitedStorage", "downloads"],
   "background": { "service_worker": "src/background.js" },
   "content_scripts": [
     {

@@ -8,6 +8,8 @@ const CHUNK_MS = 2000; // o que se pode perder se o browser falhar
 const SLOW_START_MS = 20_000;
 const ATTACH_MS = 300;
 const SECONDS_TO_STOP = 15; // depois de a reunião terminar
+const QUIET_MS = 5000; // sem som da reunião durante este tempo, acredita-se que terminou
+const LOUD = 0.01; // amplitude a partir da qual se considera que há som
 const TYPES = [
   "video/mp4;codecs=avc1.640028,mp4a.40.2",
   "video/webm;codecs=vp9,opus", // Chrome anterior ao 126 ou sem codificador H.264
@@ -27,17 +29,20 @@ const $ = (id) => document.getElementById(id);
 const micBox = $("mic");
 
 let session = null;
-let view = "closed"; // closed | idle | silent | starting | recording | saving | saved
+let view = "closed"; // closed | idle | silent | starting | recording | saving | saved | unsaved
+let expired = false; // o consentimento era para outra reunião
 let shared = null; // o ecrã ou separador escolhido
 let mic = null;
 let audio = null;
 let mix = null; // onde se junta o som da reunião e o do microfone
+let meter = null; // mede o som da reunião
+let lastSound = -Infinity;
 let recorder = null;
 let current = null; // { id, title, type, length }
 let writes = Promise.resolve();
 let diskFailed = false;
 let clock = null;
-let countdown = null;
+let ending = null; // { gone, stopAt }, depois de a reunião parecer ter terminado
 
 function show(next) {
   view = next;
@@ -49,8 +54,11 @@ const say = (problem) => {
   $("problem").textContent = problem;
 };
 
-const report = (state) =>
-  chrome.runtime.sendMessage({ type: "recorder-state", state }).catch(() => {});
+// alert: { title, text }, para avisar na página da reunião, que é a que se está a ver.
+const report = (state, alert) =>
+  chrome.runtime
+    .sendMessage({ type: "recorder-state", state, alert })
+    .catch(() => {});
 
 const stopTracks = (stream) =>
   stream?.getTracks().forEach((track) => track.stop());
@@ -70,7 +78,14 @@ function fileName({ id, title, type }) {
   const date = new Date(id);
   const day = `${date.getFullYear()}-${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())}`;
   const time = `${twoDigits(date.getHours())}h${twoDigits(date.getMinutes())}`;
-  const safeTitle = title.replace(/[\\/:*?"<>|]/g, "-").slice(0, 80);
+  // O Chrome recusa nomes com carateres invisíveis ou começados por ponto ou til.
+  const safeTitle =
+    [...title]
+      .slice(0, 80)
+      .join("")
+      .replace(/[\\/:*?"<>|]/g, "-")
+      .replace(/\p{C}/gu, "")
+      .replace(/^[\s.~]+/, "") || "Reunião";
   return `${safeTitle} ${day} ${time}.${type.includes("mp4") ? "mp4" : "webm"}`;
 }
 
@@ -90,11 +105,25 @@ async function readRecording(info) {
   return new Blob([header, blob.slice(1024)], { type: info.type });
 }
 
-function download(url, name) {
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  link.click();
+const DOWNLOAD_ERRORS = {
+  USER_CANCELED: "a transferência foi cancelada",
+  FILE_NO_SPACE: "não há espaço no disco",
+  FILE_ACCESS_DENIED: "o browser não pode escrever na pasta de transferências",
+};
+
+// Só termina quando o ficheiro está mesmo na pasta de transferências.
+async function download(url, name) {
+  const id = await chrome.downloads.download({ url, filename: name });
+  for (;;) {
+    const [item] = await chrome.downloads.search({ id });
+    if (item?.state === "complete") return;
+    if (item?.state !== "in_progress")
+      throw new Error(
+        DOWNLOAD_ERRORS[item?.error] ??
+          `o browser não terminou a transferência (${item?.error ?? "sem motivo"})`,
+      );
+    await sleep(500);
+  }
 }
 
 // Passa a imagem partilhada pelo worker, que a torna própria para gravar.
@@ -104,7 +133,8 @@ async function prepareFrames(track) {
   const { writable } = output;
   const worker = new Worker("frames.js");
   const ready = new Promise((resolve) => {
-    worker.onmessage = resolve;
+    worker.onmessage = ({ data }) =>
+      data === "ready" ? resolve() : watchMeeting();
   });
   worker.postMessage(
     { source: { readable, writable, width: WIDTH, height: HEIGHT } },
@@ -157,14 +187,14 @@ async function choose() {
 }
 
 async function start() {
+  if (expired) return stopTracks(shared);
   show("starting");
   try {
     await record();
   } catch (error) {
     stopTracks(shared);
-    show("idle");
+    show(expired ? "closed" : "idle");
     say(`Não foi possível começar a gravar: ${error.message}.`);
-    return;
   }
 }
 
@@ -172,6 +202,7 @@ async function start() {
 async function started() {
   say("");
   show("recording");
+  if (expired) return finish();
   report("recording");
   const tick = () => {
     const elapsed = duration(Date.now() - current.id);
@@ -203,8 +234,12 @@ async function record() {
   silence.offset.value = 0;
   silence.connect(mix);
   silence.start();
-  if (shared.getAudioTracks().length)
-    audio.createMediaStreamSource(shared).connect(mix);
+  if (shared.getAudioTracks().length) {
+    meter = new AnalyserNode(audio, { fftSize: 32768 }); // cerca de 0,7 s de som
+    const meetingSound = audio.createMediaStreamSource(shared);
+    meetingSound.connect(mix);
+    meetingSound.connect(meter);
+  }
 
   const [picture] = shared.getVideoTracks();
   picture.addEventListener("ended", finish); // "Parar partilha", ou separador fechado
@@ -297,9 +332,15 @@ function syncMic() {
     if (view !== "recording") return stopTracks(mic);
     say("");
     audio.createMediaStreamSource(mic).connect(mix);
-    mic
-      .getAudioTracks()[0]
-      .addEventListener("ended", () => loseMic("O microfone foi desligado"));
+    mic.getAudioTracks()[0].addEventListener("ended", () => {
+      loseMic("O microfone foi desligado");
+      report("recording", {
+        title: "A tua voz deixou de ser gravada",
+        text: [
+          "O microfone foi desligado. A gravação continua sem ele. Podes voltar a ligá-lo no gravador.",
+        ],
+      });
+    });
   });
   return micWork;
 }
@@ -327,56 +368,134 @@ function finish() {
 }
 
 async function save() {
-  show("saving");
   clearInterval(clock);
-  cancelCountdown();
+  stopEnding();
   document.title = "Gravador do Grava Já";
   [shared, mic].forEach(stopTracks);
   audio.close();
+  await deliver();
+}
 
+// A cópia no browser só é apagada depois de o ficheiro estar no disco.
+async function deliver() {
+  show("saving");
+  await writes;
+  if (!current.length) {
+    show("closed");
+    say("Não chegou a ser gravado nada.");
+    report("idle", {
+      title: "A gravação parou",
+      text: ["Não chegou a ser gravado nada."],
+    });
+    return;
+  }
+
+  const cut = diskFailed
+    ? "A gravação parou antes do fim porque o disco não aceitou mais dados."
+    : "";
   try {
-    await writes;
     const blob = await readRecording(current);
-    if (!blob.size) throw new Error("não chegou a ser gravado nada");
     const url = URL.createObjectURL(blob);
     const name = fileName(current);
-    download(url, name);
+    await download(url, name);
     await recordings.remove(current.id);
 
     const megabytes = Math.max(1, Math.round(blob.size / 1e6));
-    $("file").textContent = `${name} (${duration(current.length)}, ${megabytes} MB)`;
+    $("file").textContent =
+      `${name} (${duration(current.length)}, ${megabytes} MB)`;
     $("playback").src = url;
-    $("save-again").addEventListener("click", () => download(url, name));
+    $("save-again").addEventListener("click", () => saveCopy(url, name));
     show("saved");
-    report("saved");
-    if (diskFailed)
-      say(
-        "A gravação parou antes do fim porque o disco não aceitou mais dados. Verifica o espaço livre.",
-      );
-  } catch (error) {
-    show("closed");
-    report("idle");
-    say(
-      `Não foi possível guardar a gravação: ${error.message}. Recarrega esta página para tentares recuperá-la.`,
+    if (cut) say(`${cut} Verifica o espaço livre.`);
+    else say(expired ? "A gravação parou porque abriste outra reunião." : "");
+    report(
+      "saved",
+      cut && {
+        title: "A gravação parou antes do fim",
+        text: [
+          "O disco não aceitou mais dados. O que já estava gravado ficou na pasta de transferências.",
+        ],
+      },
     );
+  } catch (error) {
+    show("unsaved");
+    say(`${cut} Não foi possível guardar o ficheiro: ${error.message}.`.trim());
+    report("unsaved", {
+      title: "A gravação não foi guardada",
+      text: [
+        `Motivo: ${error.message}. Ficou uma cópia no browser: tenta outra vez no gravador.`,
+      ],
+    });
   }
 }
 
-function startCountdown() {
-  cancelCountdown();
-  let left = SECONDS_TO_STOP;
-  $("left").textContent = left;
-  $("ended").hidden = false;
-  countdown = setInterval(() => {
-    left -= 1;
-    $("left").textContent = left;
-    if (left === 0) finish();
-  }, 1000);
+async function saveCopy(url, name) {
+  say("");
+  try {
+    await download(url, name);
+    return true;
+  } catch (error) {
+    say(`Não foi possível guardar o ficheiro: ${error.message}.`);
+    return false;
+  }
 }
 
-function cancelCountdown() {
-  clearInterval(countdown);
+function meetingIsLoud() {
+  if (!meter) return false;
+  const samples = new Float32Array(meter.fftSize);
+  meter.getFloatTimeDomainData(samples);
+  return samples.some((sample) => Math.abs(sample) > LOUD);
+}
+
+// Chamada duas vezes por segundo. O botão de sair pode desaparecer sem a reunião ter
+// terminado, por isso só começa a contar para parar quando também deixa de haver som.
+function watchMeeting() {
+  if (view !== "recording") return;
+  const now = performance.now();
+  if (meetingIsLoud()) lastSound = now;
+  if (!ending) return;
+
+  if (!ending.gone && now - lastSound < QUIET_MS) {
+    ending.stopAt = null;
+    $("ended").hidden = true;
+    return;
+  }
+  if (!ending.stopAt) {
+    ending.stopAt = now + SECONDS_TO_STOP * 1000;
+    ending.wentQuiet = true;
+    chrome.runtime.sendMessage({ type: "show-recorder" }).catch(() => {});
+  }
+  const left = Math.ceil((ending.stopAt - now) / 1000);
+  $("left").textContent = Math.max(0, left);
+  $("ended").hidden = false;
+  if (left <= 0) finish();
+}
+
+function stopEnding() {
+  ending = null;
   $("ended").hidden = true;
+}
+
+// same: se é a mesma reunião, ou null se a plataforma não o disser. Nesse caso só se
+// continua se o som nunca parou, porque então ninguém chegou a sair.
+function resume(same) {
+  const continues =
+    view === "recording" && !expired && (same ?? !ending?.wentQuiet);
+  if (continues) stopEnding();
+  else finish();
+  return continues;
+}
+
+// O consentimento foi dado para outra reunião: esta página já não pode gravar.
+function expire() {
+  if (["saving", "saved", "unsaved"].includes(view)) return;
+  expired = true;
+  if (view !== "recording") report("expired");
+  if (["idle", "silent"].includes(view)) {
+    stopTracks(shared);
+    show("closed");
+    say("Este gravador era para outra reunião.");
+  } else finish();
 }
 
 async function showInterrupted() {
@@ -394,12 +513,13 @@ async function showInterrupted() {
     };
     item.append(
       text,
-      button("Guardar", async () =>
-        download(
-          URL.createObjectURL(await readRecording(info)),
-          fileName(info),
-        ),
-      ),
+      button("Guardar", async ({ target }) => {
+        target.disabled = true;
+        const url = URL.createObjectURL(await readRecording(info));
+        if (await saveCopy(url, fileName(info)))
+          target.textContent = "Guardar outra vez";
+        target.disabled = false;
+      }),
       button("Apagar", async () => {
         if (!confirm("Apagar esta gravação? Não é possível recuperá-la."))
           return;
@@ -417,13 +537,15 @@ $("start").addEventListener("click", choose);
 $("retry").addEventListener("click", choose);
 $("accept-silent").addEventListener("click", start);
 $("stop").addEventListener("click", finish);
-$("continue").addEventListener("click", cancelCountdown);
+$("continue").addEventListener("click", stopEnding);
+$("try-again").addEventListener("click", deliver);
 micBox.addEventListener("change", syncMic);
 
-chrome.runtime.onMessage.addListener((message) => {
-  if (view !== "recording") return;
-  if (message.type === "meeting-ended") startCountdown();
-  if (message.type === "meeting-resumed") cancelCountdown();
+chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+  if (message.type === "meeting-ended")
+    ending = { ...ending, gone: message.gone || ending?.gone };
+  if (message.type === "meeting-resumed") reply(resume(message.same));
+  if (message.type === "meeting-changed") expire();
 });
 
 addEventListener("beforeunload", (event) => {
@@ -431,7 +553,7 @@ addEventListener("beforeunload", (event) => {
     event.preventDefault();
 });
 addEventListener("pagehide", () => {
-  if (view !== "saved") report("idle");
+  if (!expired && !["saved", "unsaved"].includes(view)) report("idle");
 });
 
 async function init() {
@@ -439,7 +561,7 @@ async function init() {
     .sendMessage({ type: "recorder-hello" })
     .catch(() => null);
   // Sem sessão, ou com ela já usada, ninguém confirmou o consentimento.
-  if (session && session.state !== "saved") {
+  if (session && !["saved", "unsaved", "expired"].includes(session.state)) {
     $("pick").textContent =
       session.meetingTabId === null
         ? "Se a reunião estiver numa aplicação, escolhe o ecrã inteiro. Se estiver no browser, escolhe o separador dela."

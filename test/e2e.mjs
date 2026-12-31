@@ -49,7 +49,21 @@ async function until(what, check, timeout = 30_000) {
   );
 }
 
-async function launch(dir = mkdtempSync(path.join(tmpdir(), "grava-ja-"))) {
+// Um perfil novo que guarda as transferências numa pasta própria. Não se usa a opção
+// do protocolo de testes porque ignora o nome que a extensão dá ao ficheiro.
+function newProfile() {
+  const dir = mkdtempSync(path.join(tmpdir(), "grava-ja-"));
+  const folder = path.join(dir, "downloads");
+  mkdirSync(folder);
+  mkdirSync(path.join(dir, "profile", "Default"), { recursive: true });
+  writeFileSync(
+    path.join(dir, "profile", "Default", "Preferences"),
+    JSON.stringify({ download: { default_directory: folder } }),
+  );
+  return dir;
+}
+
+async function launch(dir = newProfile()) {
   const args = [
     `--user-data-dir=${path.join(dir, "profile")}`,
     "--headless=new",
@@ -111,13 +125,15 @@ async function launch(dir = mkdtempSync(path.join(tmpdir(), "grava-ja-"))) {
         );
       return result.value;
     };
+    let answer = null; // quem responde aos pedidos da página simulada
     const page = {
       targetId,
       run,
       call,
       // Responde a todos os pedidos de um endereço com uma página simulada.
       async mock(url, html) {
-        listeners.push((message) => {
+        if (answer) listeners.splice(listeners.indexOf(answer), 1);
+        answer = (message) => {
           if (
             message.sessionId !== sessionId ||
             message.method !== "Fetch.requestPaused"
@@ -131,7 +147,8 @@ async function launch(dir = mkdtempSync(path.join(tmpdir(), "grava-ja-"))) {
             ],
             body: Buffer.from(html).toString("base64"),
           }).catch(() => {});
-        });
+        };
+        listeners.push(answer);
         await call("Fetch.enable", {
           patterns: [{ urlPattern: `${new URL(url).origin}/*` }],
         });
@@ -298,9 +315,10 @@ const LEAVE = `document.getElementById('leave').remove()`;
 
 // Um tom de 1000 Hz faz de voz dos outros participantes.
 const TALK = `(async () => {
+  // volume: 0.3 a falar, 0 em silêncio
   const audio = new AudioContext();
   const tone = audio.createOscillator();
-  const volume = audio.createGain();
+  const volume = window.volume = audio.createGain();
   tone.frequency.value = 1000;
   volume.gain.value = 0.3;
   tone.connect(volume).connect(audio.destination);
@@ -339,13 +357,8 @@ const INSPECT = `(async () => {
   return { seconds, tone, loudest, size: video.videoWidth + 'x' + video.videoHeight, green: green > 150 && red < 80 && blue < 80 };
 })()`;
 
-async function captureDownloads(browser) {
+function downloaded(browser) {
   const folder = path.join(browser.dir, "downloads");
-  mkdirSync(folder, { recursive: true });
-  await browser.send("Browser.setDownloadBehavior", {
-    behavior: "allow",
-    downloadPath: folder,
-  });
   return () =>
     until("ficheiro MP4 guardado", async () => {
       const [name = "", ...others] = readdirSync(folder);
@@ -367,15 +380,19 @@ function expect(what, condition, value) {
   if (!condition) throw new Error(`${what}: ${JSON.stringify(value)}`);
 }
 
-async function startRecording(browser, { talk = false, shots = false } = {}) {
+async function startRecording(
+  browser,
+  { talk = false, shots = false } = {},
+  [url, join] = ["https://meet.google.com/abc-defg-hij", JOIN.meet],
+) {
   const meeting = await browser.open();
-  await meeting.mock("https://meet.google.com/abc-defg-hij", lobby);
+  await meeting.mock(url, lobby);
   await sleep(4500);
   if (await meeting.card())
     throw new Error("sugeriu gravar antes de entrar na reunião");
   if (talk) await meeting.run(TALK);
 
-  await meeting.run(JOIN.meet);
+  await meeting.run(join);
   await meeting.waitCard("Queres gravar esta reunião?", FIRST_REPLY);
   if (shots) await meeting.shot("1-sugestao");
   await meeting.consent("Gravar");
@@ -398,7 +415,7 @@ async function startRecording(browser, { talk = false, shots = false } = {}) {
 
 const scenarios = {
   async "gravar, sair da reunião e guardar"(browser) {
-    const saved = await captureDownloads(browser);
+    const saved = downloaded(browser);
     const { meeting, recorder } = await startRecording(browser, {
       talk: true,
       shots: true,
@@ -415,7 +432,13 @@ const scenarios = {
     await meeting.run(`document.body.style.background = '#00c800'`);
     await recorder.shot("3-a-gravar");
 
+    // Se o botão de sair desaparecer mas houver som, a reunião não terminou.
     await meeting.run(LEAVE);
+    await sleep(12_000);
+    const during = await recorder.text();
+    expect("com som não para", !during.includes("A reunião terminou"), during);
+    await browser.active(meeting);
+    await meeting.run(`volume.gain.value = 0`);
     await recorder.waitText("A reunião terminou");
     await browser.active(recorder);
     await recorder.shot("4-terminou");
@@ -436,8 +459,103 @@ const scenarios = {
     expect("cópia apagada", !text.includes("Gravações interrompidas"), text);
   },
 
+  async "outra reunião no mesmo separador"(browser) {
+    const saved = downloaded(browser);
+    const { meeting, recorder } = await startRecording(browser);
+    // Basta abrir outra, ainda sem entrar, para a gravação da primeira parar.
+    await meeting.mock(
+      "https://meet.google.com/xyz-outr-abc",
+      lobby.replace("Reuniao de teste", "Outra reuniao"),
+    );
+    await recorder.waitText("Gravação guardada", 14_000);
+    await recorder.waitText("porque abriste outra reunião");
+    await saved();
+    await meeting.run(JOIN.meet);
+    await meeting.waitCard("Queres gravar esta reunião?");
+
+    // O consentimento da segunda também não serve para uma terceira.
+    await meeting.consent("Gravar");
+    await meeting.clickCard("Gravar");
+    const second = await browser.newRecorder();
+    await second.waitText('escolhe "Outra reuniao"');
+    await meeting.mock("https://meet.google.com/ter-ceir-abc", lobby);
+    await second.waitText("Este gravador era para outra reunião");
+    await second.call("Page.reload"); // recarregar também não pode contornar isto
+    await second.waitText("Para gravar, entra numa reunião");
+    const text = await second.text();
+    expect("sem consentimento", !text.includes("Escolher e gravar"), text);
+
+    // Com um novo consentimento, o mesmo gravador volta a servir.
+    await meeting.run(JOIN.meet);
+    await meeting.waitCard("Queres gravar esta reunião?");
+    await meeting.consent("Gravar");
+    await meeting.clickCard("Gravar");
+    await second.waitText('escolhe "Reuniao de teste"');
+  },
+
+  async "Teams: voltar a entrar sem se saber se é a mesma"(browser) {
+    const saved = downloaded(browser);
+    const { meeting, recorder } = await startRecording(
+      browser,
+      { talk: true },
+      ["https://teams.microsoft.com/v2/", JOIN.teams],
+    );
+    // O botão desaparece e volta, sempre com som: ninguém saiu, continua a gravar.
+    await meeting.run(`document.getElementById('hangup-button').remove()`);
+    await sleep(8000);
+    await meeting.run(JOIN.teams);
+    await sleep(6000);
+    expect("continua", (await recorder.run("view")) === "recording");
+
+    // Saiu mesmo e entrou noutra: para, guarda e volta a pedir o consentimento.
+    await meeting.run(
+      `volume.gain.value = 0; document.getElementById('hangup-button').remove()`,
+    );
+    await recorder.waitText("A reunião terminou");
+    await meeting.run(JOIN.teams);
+    await meeting.waitCard("A gravação anterior parou e vai ser guardada");
+    await recorder.waitText("Gravação guardada");
+    await saved();
+    const card = await meeting.card();
+    expect("pedido à vista", card.includes("Todos os participantes"), card);
+  },
+
+  async "falhas a meio: microfone, disco e transferência"(browser) {
+    await browser.send("Browser.setDownloadBehavior", { behavior: "deny" });
+    const { meeting, recorder } = await startRecording(browser);
+    await until("microfone ligado", () => recorder.run("Boolean(mic)"));
+    await recorder.run(
+      `mic.getAudioTracks()[0].dispatchEvent(new Event('ended')); 0`,
+    );
+    await meeting.waitCard("A tua voz deixou de ser gravada");
+    await meeting.shot("11-sem-voz");
+    await browser.badge("REC");
+    await sleep(3000);
+
+    await recorder.run(
+      `window.append = recordings.append; recordings.append = () => Promise.reject(new Error('disco cheio')); 0`,
+    );
+    await meeting.waitCard("A gravação não foi guardada");
+    await recorder.waitText("o disco não aceitou mais dados");
+    await browser.badge("");
+    await meeting.clickCard("Ver o gravador");
+    await browser.active(recorder);
+    await recorder.shot("12-por-guardar");
+    const chunks = () =>
+      recorder.run(`recordings.read(current).then((blob) => blob.size)`);
+    expect("a cópia fica", (await chunks()) > 0);
+
+    const saved = downloaded(browser);
+    await browser.send("Browser.setDownloadBehavior", { behavior: "default" });
+    await recorder.click("Tentar guardar outra vez");
+    await recorder.waitText("Gravação guardada");
+    await meeting.waitCard("A gravação parou antes do fim");
+    await saved();
+    expect("a cópia é apagada", (await chunks()) === 0);
+  },
+
   async "voltar a entrar e fechar o separador da reunião"(browser) {
-    const saved = await captureDownloads(browser);
+    const saved = downloaded(browser);
     const { meeting, recorder } = await startRecording(browser);
     await meeting.run(LEAVE);
     await recorder.waitText("A reunião terminou");
@@ -462,7 +580,7 @@ const scenarios = {
 
     const again = await launch(browser.dir);
     try {
-      const saved = await captureDownloads(again);
+      const saved = downloaded(again);
       const popup = await again.open(
         `chrome-extension://${again.extensionId}/popup/popup.html`,
       );
@@ -573,29 +691,36 @@ if (!CHROME)
     "Chrome não encontrado. Indica o caminho na variável CHROME.",
   );
 
-const results = await Promise.all(
-  Object.entries(scenarios)
-    .filter(([name]) => name.includes(process.argv[2] ?? ''))
-    .map(async ([name, scenario]) => {
-    const started = Date.now();
-    let browser;
-    let error;
-    try {
-      browser = await launch();
-      await Promise.race([
-        scenario(browser),
-        sleep(120_000).then(() => {
-          throw new Error("excedeu 120 s");
-        }),
-      ]);
-    } catch (caught) {
-      error = caught;
-    }
-    await browser?.close();
-    console.log(
-      `${error ? "FALHOU" : "ok    "} ${name} (${((Date.now() - started) / 1000).toFixed(0)} s)${error ? `\n       ${error.message}` : ""}`,
-    );
-    return !error;
+// Quatro browsers de cada vez: com mais, a máquina fica lenta e as gravações falham.
+const waiting = Object.entries(scenarios).filter(([name]) =>
+  name.includes(process.argv[2] ?? ""),
+);
+const results = [];
+await Promise.all(
+  Array.from({ length: 4 }, async () => {
+    while (waiting.length) results.push(await check(...waiting.shift()));
   }),
 );
+
+async function check(name, scenario) {
+  const started = Date.now();
+  let browser;
+  let error;
+  try {
+    browser = await launch();
+    await Promise.race([
+      scenario(browser),
+      sleep(120_000).then(() => {
+        throw new Error("excedeu 120 s");
+      }),
+    ]);
+  } catch (caught) {
+    error = caught;
+  }
+  await browser?.close();
+  console.log(
+    `${error ? "FALHOU" : "ok    "} ${name} (${((Date.now() - started) / 1000).toFixed(0)} s)${error ? `\n       ${error.message}` : ""}`,
+  );
+  return !error;
+}
 process.exit(results.every(Boolean) ? 0 : 1);

@@ -14,7 +14,7 @@ Extensão para Chrome e Edge que sugere gravar as reuniões do Google Meet, Micr
 2. Pede autorização a todos os participantes e marca a caixa a confirmar que concordaram. Só então o botão **Gravar** fica ativo.
 3. **Gravar** abre o gravador num separador ao lado da reunião. Carrega em **Escolher e gravar** e escolhe o separador da reunião na janela do browser.
 4. Na primeira vez, o browser pede acesso ao microfone. Depois disso voltas à reunião, e o ícone da extensão mostra **REC**.
-5. Quando sais da reunião, a gravação para ao fim de 15 segundos e é guardada na pasta de transferências. Também podes carregar em **Parar e guardar** a qualquer momento.
+5. Quando sais da reunião e deixa de haver som, a gravação para ao fim de 15 segundos e é guardada na pasta de transferências. Também podes carregar em **Parar e guardar** a qualquer momento.
 
 Para reuniões na aplicação do Teams ou do Zoom não há sugestão automática: abre o gravador pelo ícone da extensão. É também aí que se liga ou desliga a sugestão em cada plataforma.
 
@@ -31,13 +31,22 @@ O Grava Já é um projeto independente, sem ligação à Google, à Microsoft ou
 
 ## A ter em conta
 
+- **Cada consentimento vale para uma reunião.** Se abrires outra no mesmo separador, a gravação para, é guardada, e a extensão volta a perguntar. O Teams não indica no endereço que reunião é, por isso para também se saíres e voltares a entrar na mesma.
 - **Liga a partilha do áudio** ao escolher o separador. Sem ela só fica gravado o teu microfone, e o gravador avisa-te antes de começar.
 - **O teu microfone é gravado mesmo em mudo na reunião.** Para o evitar, desliga-o no separador do gravador, antes ou durante a gravação.
 - **Não feches o separador do gravador** enquanto estiver a gravar. O browser pede confirmação se tentares.
-- **Se o browser falhar a meio**, abre o ícone da extensão e escolhe **Recuperar gravação interrompida**. Perdem-se só os últimos segundos.
+- **Se o browser falhar a meio ou o ficheiro não chegar a ser guardado**, abre o ícone da extensão e escolhe **Recuperar gravação interrompida**. Numa falha do browser perdem-se só os últimos segundos.
 - **Reuniões longas geram ficheiros grandes.** O vídeo é gravado a 1080p e 2,5 Mbps, o que pode chegar a cerca de 1,2 GB por hora. Para a guardar é preciso ter livre cerca do dobro desse espaço, porque a cópia de segurança só é apagada no fim.
 - **O som pode ficar desacertado da imagem**, até cerca de 0,4 s, se o computador estiver muito ocupado quando a gravação começa. Fecha antes os programas pesados.
 - **O ficheiro é MP4** no Chrome 126 ou mais recente, e WebM nas versões anteriores.
+
+## Permissões
+
+| Permissão          | Para quê                                                                       |
+| ------------------ | ------------------------------------------------------------------------------ |
+| `storage`          | Guardar as tuas preferências e saber que separador grava cada reunião          |
+| `downloads`        | Confirmar que o ficheiro ficou no disco antes de apagar a cópia de segurança   |
+| `unlimitedStorage` | Impedir que o browser apague a cópia de segurança quando falta espaço no disco |
 
 ## Código
 
@@ -59,7 +68,7 @@ A deteção das reuniões depende de elementos das páginas de cada plataforma. 
 node test/e2e.mjs
 ```
 
-Precisa de Node 22 e do Chrome, e demora cerca de um minuto. As gravações são reais, com um microfone simulado. As reuniões são páginas simuladas, por isso a deteção em chamadas reais tem de ser confirmada à mão.
+Precisa de Node 22 e do Chrome, e demora cerca de dois minutos. As gravações são reais, com um microfone simulado. As reuniões são páginas simuladas, por isso a deteção em chamadas reais tem de ser confirmada à mão.
 
 ## Licença
 
